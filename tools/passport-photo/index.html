@@ -9,21 +9,21 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="../../css/style.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.6.2/cropper.min.css">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=20261214">
 </head>
 <body>
   <!-- Header -->
   <header class="tool-header">
     <div class="container">
       <a href="../../" class="back-link" id="nav-back-link">← <span>Toolbox</span></a>
-      <h1 id="nav-title-link" style="cursor:pointer;">Passport Photo</h1>
+      <h1><button class="title-reset" type="button" id="nav-title-link" aria-label="Passport Photo, start over">Passport Photo</button></h1>
     </div>
   </header>
 
   <!-- Stepper -->
   <div class="container">
     <div class="stepper">
-      <div class="stepper-step active" data-step="1">
+      <div class="stepper-step active" data-step="1" aria-current="step">
         <span class="stepper-num">1</span>
         <span>Upload</span>
       </div>
@@ -43,14 +43,15 @@
   <!-- Tool Body -->
   <main class="tool-body">
     <div class="container">
+      <p class="tool-status" id="tool-status" role="status" hidden></p>
 
       <!-- Step 1: Upload & Select Standard -->
       <div class="step-panel active" id="step-1">
         <div class="upload-area" id="upload-area">
           <div class="upload-icon">📷</div>
           <h3 id="upload-title">Drop your photo here</h3>
-          <p id="upload-subtitle">or click to browse — JPG, PNG supported</p>
-          <input type="file" id="file-input" accept="image/jpeg,image/png,image/webp">
+          <p id="upload-subtitle">or click to browse · JPG, PNG or WebP</p>
+          <input type="file" id="file-input" aria-label="Upload a photo" accept="image/jpeg,image/png,image/webp">
         </div>
         <div style="text-align: center; margin-top: 16px; display: none;" id="cancel-add-container">
           <button class="btn btn-secondary btn-sm" id="btn-cancel-add">Cancel adding new person</button>
@@ -62,17 +63,14 @@
         </div>
 
         <div class="standard-selector">
-          <label style="font-size:0.8rem;font-weight:600;color:#444;text-transform:uppercase;letter-spacing:0.04em;">
-            Photo Standard
-          </label>
-          <div class="standard-grid" id="standard-grid">
+          <h2 class="section-label" id="standard-title">Photo Standard</h2>
+          <p class="helper-text" id="size-note" hidden>Everyone on this print job uses the same photo dimensions.</p>
+          <div class="standard-grid" id="standard-grid" role="group" aria-labelledby="standard-title">
             <!-- Filled by JS -->
           </div>
-          <div id="custom-size-inputs" style="display:none; margin-top:16px; gap:8px; align-items:center;">
-            <label style="font-size:0.85rem;font-weight:500;">Width (mm):</label>
-            <input type="number" id="custom-w" value="35" step="1" min="10" style="width:70px; padding:6px; border:1px solid #ccc; border-radius:4px;">
-            <label style="font-size:0.85rem;font-weight:500; margin-left:8px;">Height (mm):</label>
-            <input type="number" id="custom-h" value="45" step="1" min="10" style="width:70px; padding:6px; border:1px solid #ccc; border-radius:4px;">
+          <div id="custom-size-inputs" style="display:none;">
+            <label>Width (mm) <input required type="number" id="custom-w" value="35" step="any" min="10" max="420"></label>
+            <label>Height (mm) <input required type="number" id="custom-h" value="45" step="any" min="10" max="420"></label>
           </div>
         </div>
 
@@ -103,13 +101,11 @@
         <!-- Photo Bank -->
         <div class="photo-bank-section">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-            <label style="font-size:0.8rem;font-weight:600;color:#444;text-transform:uppercase;letter-spacing:0.04em;margin:0;">
-              Photos Added
-            </label>
+            <h2 class="section-label">Photos Added</h2>
             <button class="btn btn-secondary btn-sm" id="btn-add-another" style="display:none;padding:4px 10px;font-size:0.75rem;">+ Add Another Person</button>
           </div>
           <p class="photo-bank-empty" id="photo-bank-empty">No photos added yet. Crop your photo and click "Add to Print".</p>
-          <div class="photo-bank" id="photo-bank" style="display:none;"></div>
+          <div class="photo-bank" id="photo-bank" hidden></div>
         </div>
       </div>
 
@@ -118,18 +114,18 @@
         <!-- Layout controls row -->
         <div class="layout-controls">
           <div class="form-group">
-            <label>Paper Size</label>
+            <label for="paper-select">Paper Size</label>
             <select class="form-select" id="paper-select"></select>
           </div>
           <div class="form-group">
-            <label>Orientation</label>
+            <label for="orientation-select">Orientation</label>
             <select class="form-select" id="orientation-select">
               <option value="landscape" selected>Landscape</option>
               <option value="portrait">Portrait</option>
             </select>
           </div>
           <div class="form-group">
-            <label>Output Format</label>
+            <label for="format-select">Output Format</label>
             <select class="form-select" id="format-select">
               <option value="jpeg">JPEG (smaller file)</option>
               <option value="png">PNG (lossless)</option>
@@ -139,26 +135,31 @@
 
         <!-- Border presets -->
         <div class="border-preset-section">
-          <label style="font-size:0.8rem;font-weight:600;color:#444;text-transform:uppercase;letter-spacing:0.04em;display:block;margin-bottom:8px;">
-            Border Mode
-          </label>
+          <h2 class="section-label">Border Mode</h2>
           <div class="border-presets" id="border-presets"></div>
         </div>
 
         <!-- Photo quantities -->
         <div class="qty-section">
-          <label style="font-size:0.8rem;font-weight:600;color:#444;text-transform:uppercase;letter-spacing:0.04em;display:block;margin-bottom:8px;">
-            Photo Quantities
-          </label>
+          <div class="qty-heading">
+            <h2 class="section-label">Copies per person</h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-add-from-print">+ Add Another Person</button>
+          </div>
           <div id="qty-controls"></div>
         </div>
 
         <!-- Preview & Download -->
         <div class="preview-wrapper">
-          <canvas id="print-canvas"></canvas>
-          <div class="layout-info" id="layout-info"></div>
+          <div class="page-controls" id="page-controls" hidden>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-prev-page" aria-label="Previous sheet">←</button>
+            <span id="page-number" aria-live="polite"></span>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-next-page" aria-label="Next sheet">→</button>
+          </div>
+          <canvas id="print-canvas" role="img" hidden></canvas>
+          <div class="layout-info" id="layout-info" role="status"></div>
+          <p class="helper-text" id="layout-hint"></p>
           <div class="download-actions">
-            <button class="btn btn-secondary" id="btn-back-crop">← Back</button>
+            <button class="btn btn-secondary" id="btn-back-crop">← Back to Crop</button>
             <button class="btn btn-primary btn-lg" id="btn-download">Download Print File</button>
           </div>
         </div>
@@ -174,6 +175,6 @@
   </footer>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/cropperjs/1.6.2/cropper.min.js"></script>
-  <script src="app.js"></script>
+  <script src="app.js?v=20261214"></script>
 </body>
 </html>
