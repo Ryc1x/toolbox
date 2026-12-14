@@ -32,22 +32,28 @@ const BORDER_PRESETS = [
 ];
 
 const DPI = 300;
+const MAX_QUANTITY = 1500;
 
 // ===== State =====
 let state = {
   standard: STANDARDS[0],
   cropper: null,
-  // Multi-person photo bank: [{ id, label, croppedCanvas, imageURL, qty }]
+  // IDs are allocated only by saveCurrentCrop, for manual and automatic crops alike.
   photos: [],
   nextPhotoId: 1,
-  // Current upload in progress
-  currentFile: null,
+  currentPhotoId: null,
+  currentPhotoRemoved: false,
   currentImageURL: null,
+  cropReady: false,
   paper: PAPERS[0],
   borderPreset: BORDER_PRESETS[0],
   orientation: 'landscape',
+  step: 1,
   isAddingAnother: false,
-  autoCropped: false,
+  addingFromStep: 2,
+  printPage: 0,
+  pageCount: 0,
+  downloading: false,
 };
 
 // ===== DOM References =====
@@ -60,16 +66,19 @@ function init() {
   renderPapers();
   renderBorderPresets();
   bindEvents();
+  const url = new URL(window.location);
+  if (url.searchParams.has('step')) url.searchParams.set('step', 1);
+  if (url.protocol !== 'file:') window.history.replaceState({ step: 1 }, '', url);
 }
 
 // ===== Render =====
 function renderStandards() {
   const grid = $('#standard-grid');
   grid.innerHTML = STANDARDS.map((s, i) => `
-    <div class="standard-option${i === 0 ? ' selected' : ''}" data-id="${s.id}">
+    <button type="button" class="standard-option${i === 0 ? ' selected' : ''}" data-id="${s.id}" aria-pressed="${i === 0}">
       <span class="std-name">${s.name}</span>
       <span class="std-size">${s.label}</span>
-    </div>
+    </button>
   `).join('');
 }
 
@@ -82,93 +91,92 @@ function renderPapers() {
 function renderBorderPresets() {
   const container = $('#border-presets');
   container.innerHTML = BORDER_PRESETS.map((b, i) => `
-    <div class="border-option${i === 0 ? ' selected' : ''}" data-id="${b.id}">
+    <button type="button" class="border-option${i === 0 ? ' selected' : ''}" data-id="${b.id}" aria-pressed="${i === 0}">
       <span class="border-name">${b.name}</span>
       <span class="border-desc">${b.desc}</span>
-    </div>
+    </button>
   `).join('');
 }
 
 function renderPhotoBank() {
   const bank = $('#photo-bank');
-  const emptyMsg = $('#photo-bank-empty');
-
-  if (state.photos.length === 0) {
-    bank.style.display = 'none';
-    emptyMsg.style.display = 'block';
-    return;
-  }
-
-  emptyMsg.style.display = 'none';
-  bank.style.display = 'block';
-
-  bank.innerHTML = state.photos.map(p => {
-    const thumbURL = p.croppedCanvas.toDataURL('image/jpeg', 0.6);
-    return `
-      <div class="photo-bank-item" data-id="${p.id}">
-        <img src="${thumbURL}" alt="${p.label}">
-        <div class="photo-bank-info">
-          <input type="text" class="photo-label-input" value="${p.label}" data-id="${p.id}" placeholder="Name">
-        </div>
-        <button class="photo-bank-remove" data-id="${p.id}" title="Remove">×</button>
+  bank.hidden = !state.photos.length;
+  $('#photo-bank-empty').hidden = Boolean(state.photos.length);
+  bank.replaceChildren(...state.photos.map(photo => {
+    const row = document.createElement('div');
+    row.className = 'photo-bank-item';
+    row.dataset.id = photo.id;
+    row.innerHTML = `
+      <img alt="">
+      <div class="photo-bank-info">
+        <input type="text" class="photo-label-input" placeholder="Name" maxlength="60">
       </div>
+      <button type="button" class="photo-bank-remove">×</button>
     `;
-  }).join('');
-
-  // Bind label editing
-  bank.querySelectorAll('.photo-label-input').forEach(input => {
-    input.addEventListener('change', (e) => {
-      const photo = state.photos.find(p => p.id === parseInt(e.target.dataset.id));
-      if (photo) photo.label = e.target.value;
+    row.querySelector('img').src = photo.thumbnail;
+    const label = row.querySelector('input');
+    label.value = photo.label;
+    label.setAttribute('aria-label', `Name for photo ${photo.id}`);
+    const remove = row.querySelector('button');
+    remove.setAttribute('aria-label', `Remove ${photo.label}`);
+    label.addEventListener('change', () => {
+      photo.label = label.value.trim() || `Person ${photo.id}`;
+      label.value = photo.label;
+      remove.setAttribute('aria-label', `Remove ${photo.label}`);
     });
-  });
-
-  // Bind remove
-  bank.querySelectorAll('.photo-bank-remove').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      const id = parseInt(e.target.dataset.id);
-      state.photos = state.photos.filter(p => p.id !== id);
+    remove.addEventListener('click', () => {
+      state.photos = state.photos.filter(p => p.id !== photo.id);
+      if (state.currentPhotoId === photo.id) {
+        state.currentPhotoId = null;
+        state.currentPhotoRemoved = true;
+      }
+      setStatus(`${photo.label} removed from the print list.`);
       renderPhotoBank();
       updateCropStepButtons();
+      ($('#photo-bank .photo-bank-remove') || $('#btn-add-photo')).focus();
     });
-  });
+    return row;
+  }));
 }
 
 function renderQuantityControls() {
   const container = $('#qty-controls');
-  if (state.photos.length === 0) {
-    container.innerHTML = '<p style="color:#888;font-size:0.85rem;">No photos added yet.</p>';
-    return;
-  }
-
-  container.innerHTML = state.photos.map(p => {
-    const thumbURL = p.croppedCanvas.toDataURL('image/jpeg', 0.5);
-    return `
-      <div class="qty-row" data-id="${p.id}">
-        <img src="${thumbURL}" alt="${p.label}" class="qty-thumb">
-        <span class="qty-label">${p.label}</span>
-        <div class="qty-spinner">
-          <button class="qty-btn qty-minus" data-id="${p.id}">−</button>
-          <span class="qty-value" data-id="${p.id}">${p.qty}</span>
-          <button class="qty-btn qty-plus" data-id="${p.id}">+</button>
-        </div>
+  container.replaceChildren(...state.photos.map(photo => {
+    const row = document.createElement('div');
+    row.className = 'qty-row';
+    row.dataset.id = photo.id;
+    row.innerHTML = `
+      <img alt="" class="qty-thumb">
+      <span class="qty-label"></span>
+      <div class="qty-spinner">
+        <button type="button" class="qty-btn qty-minus">−</button>
+        <span class="qty-value" aria-live="polite"></span>
+        <button type="button" class="qty-btn qty-plus">+</button>
       </div>
     `;
-  }).join('');
-
-  // Bind quantity buttons
-  container.querySelectorAll('.qty-minus').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      const p = state.photos.find(x => x.id === parseInt(e.target.dataset.id));
-      if (p && p.qty > 0) { p.qty--; renderQuantityControls(); renderPrintPreview(); }
-    });
-  });
-  container.querySelectorAll('.qty-plus').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      const p = state.photos.find(x => x.id === parseInt(e.target.dataset.id));
-      if (p) { p.qty++; renderQuantityControls(); renderPrintPreview(); }
-    });
-  });
+    row.querySelector('img').src = photo.thumbnail;
+    row.querySelector('.qty-label').textContent = photo.label;
+    const minus = row.querySelector('.qty-minus');
+    const plus = row.querySelector('.qty-plus');
+    minus.setAttribute('aria-label', `Fewer copies of ${photo.label}`);
+    plus.setAttribute('aria-label', `More copies of ${photo.label}`);
+    const value = row.querySelector('.qty-value');
+    const update = () => {
+      value.textContent = photo.qty;
+      minus.disabled = photo.qty === 0;
+      plus.disabled = photo.qty === MAX_QUANTITY;
+    };
+    const change = delta => {
+      photo.qty = Math.max(0, Math.min(MAX_QUANTITY, photo.qty + delta));
+      photo.autoFill = false;
+      update();
+      renderPrintPreview();
+    };
+    minus.addEventListener('click', () => change(-1));
+    plus.addEventListener('click', () => change(1));
+    update();
+    return row;
+  }));
 }
 
 // ===== Event Binding =====
@@ -186,44 +194,67 @@ function bindEvents() {
     e.preventDefault();
     uploadArea.classList.remove('dragover');
     const file = e.dataTransfer.files[0];
-    if (file && file.type.startsWith('image/')) loadFile(file);
+    if (file) loadFile(file);
   });
 
-  // Standard selection
-  $('#standard-grid').addEventListener('click', (e) => {
-    const option = e.target.closest('.standard-option');
-    if (!option) return;
-    $$('.standard-option').forEach(el => el.classList.remove('selected'));
-    option.classList.add('selected');
-    
-    const newStd = STANDARDS.find(s => s.id === option.dataset.id);
-    if (state.standard !== newStd) {
-      state.standard = newStd;
-      // Changing standard invalidates existing crops, because layout demands uniform sizing
-      state.photos = []; 
+  // One set of physical dimensions per print job.
+  const custom = $('#custom-size-inputs');
+  const applyStandard = (next) => {
+    const dimensionsChanged = state.standard.w !== next.w || state.standard.h !== next.h;
+    if (dimensionsChanged && state.photos.length &&
+        (state.isAddingAnother || !confirm('Changing the photo size clears the photos already added. Continue?'))) return false;
+    state.standard = next;
+    if (dimensionsChanged) {
+      state.photos = [];
+      state.currentPhotoId = null;
+      state.currentPhotoRemoved = false;
       renderPhotoBank();
-    }
-
-    if (state.standard.isCustom) {
-      $('#custom-size-inputs').style.display = 'flex';
-      updateCustomSize();
-    } else {
-      $('#custom-size-inputs').style.display = 'none';
       if (state.cropper) initCropper();
     }
+    return true;
+  };
+  const getCustom = () => {
+    const w = $('#custom-w').valueAsNumber;
+    const h = $('#custom-h').valueAsNumber;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 10 || h < 10 || w > 420 || h > 420) return null;
+    return { ...STANDARDS.find(s => s.id === 'custom'), w, h };
+  };
+  $('#standard-grid').addEventListener('click', (e) => {
+    const option = e.target.closest('.standard-option');
+    if (!option || state.isAddingAnother) return;
+    const next = STANDARDS.find(s => s.id === option.dataset.id);
+    if (!applyStandard(next.isCustom ? getCustom() || next : next)) return;
+    $$('.standard-option').forEach(el => {
+      el.classList.toggle('selected', el === option);
+      el.setAttribute('aria-pressed', el === option);
+    });
+    custom.style.display = next.isCustom ? 'flex' : 'none';
+    if (next.isCustom) {
+      $('#custom-w').value = state.standard.w;
+      $('#custom-h').value = state.standard.h;
+    }
+    updateUploadButton();
   });
 
   function updateCustomSize() {
     if (!state.standard.isCustom) return;
-    state.standard.w = parseFloat($('#custom-w').value) || 35;
-    state.standard.h = parseFloat($('#custom-h').value) || 45;
-    state.photos = [];
-    renderPhotoBank();
-    if (state.cropper) initCropper();
+    const next = getCustom();
+    if (!next) {
+      setStatus('Enter a width and height from 10 to 420 mm.', true);
+      updateUploadButton();
+      return;
+    }
+    if (!applyStandard(next)) {
+      $('#custom-w').value = state.standard.w;
+      $('#custom-h').value = state.standard.h;
+    }
+    setStatus('');
+    updateUploadButton();
   }
-
-  $('#custom-w').addEventListener('change', updateCustomSize);
-  $('#custom-h').addEventListener('change', updateCustomSize);
+  ['#custom-w', '#custom-h'].forEach(id => {
+    $(id).addEventListener('input', updateUploadButton);
+    $(id).addEventListener('change', updateCustomSize);
+  });
 
   // Navigation
   $('#nav-back-link').addEventListener('click', (e) => {
@@ -248,17 +279,11 @@ function bindEvents() {
   $('#btn-add-photo').addEventListener('click', addCurrentCrop);
   $('#btn-add-another').addEventListener('click', resetForAnotherPhoto);
   $('#btn-to-print').addEventListener('click', goToPrint);
-  $('#btn-back-crop').addEventListener('click', () => {
-    goToStep(2);
-    // Re-init cropper if we have a current image
-    if (state.currentImageURL) initCropper();
-  });
-
+  $('#btn-back-crop').addEventListener('click', () => goToStep(2));
+  $('#btn-add-from-print').addEventListener('click', resetForAnotherPhoto);
   $('#btn-cancel-add').addEventListener('click', () => {
     state.isAddingAnother = false;
-    $('#cancel-add-container').style.display = 'none';
-    $('#upload-title').textContent = 'Drop your photo here';
-    goToStep(2);
+    goToStep(state.addingFromStep);
   });
 
   window.addEventListener('popstate', (e) => {
@@ -266,28 +291,37 @@ function bindEvents() {
     goToStep(step, false);
   });
 
-  // Paper selection
-  $('#paper-select').addEventListener('change', () => {
-    state.paper = PAPERS.find(p => p.id === $('#paper-select').value);
-    if (state.photos.length === 1) state.photos[0].qty = calcGridSlots();
+  function layoutChanged() {
+    state.printPage = 0;
+    refreshAutoQuantity();
+    renderQuantityControls();
     renderPrintPreview();
-  });
+  }
 
-  // Orientation selection
+  $('#paper-select').addEventListener('change', (e) => {
+    state.paper = PAPERS.find(p => p.id === e.target.value);
+    layoutChanged();
+  });
   $('#orientation-select').addEventListener('change', (e) => {
     state.orientation = e.target.value;
-    if (state.photos.length === 1) state.photos[0].qty = calcGridSlots();
-    renderPrintPreview();
+    layoutChanged();
   });
-
-  // Border preset selection
   $('#border-presets').addEventListener('click', (e) => {
     const option = e.target.closest('.border-option');
     if (!option) return;
-    $$('.border-option').forEach(el => el.classList.remove('selected'));
-    option.classList.add('selected');
+    $$('.border-option').forEach(el => {
+      el.classList.toggle('selected', el === option);
+      el.setAttribute('aria-pressed', el === option);
+    });
     state.borderPreset = BORDER_PRESETS.find(b => b.id === option.dataset.id);
-    if (state.photos.length === 1) state.photos[0].qty = calcGridSlots();
+    layoutChanged();
+  });
+  $('#btn-prev-page').addEventListener('click', () => {
+    state.printPage--;
+    renderPrintPreview();
+  });
+  $('#btn-next-page').addEventListener('click', () => {
+    state.printPage++;
     renderPrintPreview();
   });
 
@@ -296,98 +330,135 @@ function bindEvents() {
 }
 
 // ===== File Handling =====
+function setStatus(message, error = false) {
+  const status = $('#tool-status');
+  status.textContent = message;
+  status.classList.toggle('error', error);
+  status.hidden = !message;
+}
+
+function updateUploadButton() {
+  const invalidSize = state.standard.isCustom &&
+    (!$('#custom-w').validity.valid || !$('#custom-h').validity.valid);
+  $('#btn-to-crop').disabled = state.isAddingAnother || !state.currentImageURL || invalidSize;
+}
+
 function handleFileSelect(e) {
   const file = e.target.files[0];
+  e.target.value = '';
   if (file) loadFile(file);
 }
 
-function loadFile(file) {
-  if (state.isAddingAnother) {
-    if (state.currentImageURL) URL.revokeObjectURL(state.currentImageURL);
-    if (state.cropper) {
-      state.cropper.destroy();
-      state.cropper = null;
+let selectedFileVersion = 0;
+async function loadFile(file) {
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+    setStatus('Choose a JPG, PNG or WebP photo.', true);
+    return;
+  }
+  const version = ++selectedFileVersion;
+  const candidate = URL.createObjectURL(file);
+  const image = new Image();
+  image.src = candidate;
+  try {
+    await image.decode();
+    if (version !== selectedFileVersion || state.step !== 1) {
+      URL.revokeObjectURL(candidate);
+      return;
     }
-    state.isAddingAnother = false;
-    $('#cancel-add-container').style.display = 'none';
-  } else {
-    if (state.currentImageURL) URL.revokeObjectURL(state.currentImageURL);
+  } catch {
+    URL.revokeObjectURL(candidate);
+    if (version === selectedFileVersion && state.step === 1) {
+      setStatus('This file could not be opened as an image. Try another JPG, PNG or WebP.', true);
+    }
+    return;
   }
 
-  state.currentFile = file;
-  state.currentImageURL = URL.createObjectURL(file);
-
-  const preview = $('#image-preview');
-  const img = $('#preview-img');
-  img.src = state.currentImageURL;
-  preview.classList.add('visible');
-
+  destroyCropper();
+  if (state.currentImageURL) URL.revokeObjectURL(state.currentImageURL);
+  state.currentImageURL = candidate;
+  state.currentPhotoId = null;
+  state.isAddingAnother = false;
+  $('#preview-img').src = candidate;
   const sizeMB = (file.size / (1024 * 1024)).toFixed(1);
-  $('#file-info').textContent = `${file.name} — ${sizeMB} MB`;
+  $('#file-info').textContent = file.name + ' · ' + image.naturalWidth + ' × ' + image.naturalHeight + ' px · ' + sizeMB + ' MB';
+  refreshUploadState();
+  setStatus('');
+}
 
-  const uploadArea = $('#upload-area');
-  $('#upload-title').textContent = 'Photo loaded';
-  $('#upload-subtitle').textContent = 'Drop another photo to replace';
-
-  $('#btn-to-crop').disabled = false;
+function refreshUploadState() {
+  const adding = state.isAddingAnother;
+  const loaded = Boolean(state.currentImageURL) && !adding;
+  $('#cancel-add-container').style.display = adding ? 'block' : 'none';
+  $('#upload-title').textContent = adding ? "Upload the next person’s photo" : loaded ? 'Photo loaded' : 'Drop your photo here';
+  $('#upload-subtitle').textContent = loaded ? 'Drop or browse to replace this photo' : 'or click to browse · JPG, PNG or WebP';
+  $('#image-preview').classList.toggle('visible', loaded);
+  $$('.standard-option').forEach(el => el.disabled = adding);
+  $('#custom-w').disabled = adding;
+  $('#custom-h').disabled = adding;
+  $('#size-note').hidden = !adding;
+  updateUploadButton();
 }
 
 // ===== Step Navigation =====
 function goToStep(n, pushHistory = true) {
-  // Fail-safe routing fixes
-  if (n === 2 && !state.currentImageURL) n = 1;
-  if (n === 3 && state.photos.length === 0 && !state.currentImageURL) n = 1;
-
-  if (state.cropper && n !== 2 && !state.isAddingAnother) {
-    state.cropper.destroy();
-    state.cropper = null;
+  if (n === 2 && !state.currentImageURL && !state.photos.length) n = 1;
+  if (n === 3 && !state.photos.length) n = state.currentImageURL ? 2 : 1;
+  if (n !== 1) {
+    selectedFileVersion++;
+    state.isAddingAnother = false;
   }
+  if (n !== 2) destroyCropper();
 
+  const changed = state.step !== n;
+  state.step = n;
   $$('.step-panel').forEach(p => p.classList.remove('active'));
   $(`#step-${n}`).classList.add('active');
 
   $$('.stepper-step').forEach(s => {
-    const stepNum = parseInt(s.dataset.step);
-    s.classList.remove('active', 'done');
-    if (stepNum === n) s.classList.add('active');
-    else if (stepNum < n) s.classList.add('done');
+    const stepNum = Number(s.dataset.step);
+    s.classList.toggle('active', stepNum === n);
+    s.classList.toggle('done', stepNum < n);
+    if (stepNum === n) s.setAttribute('aria-current', 'step');
+    else s.removeAttribute('aria-current');
   });
 
-  // History API
-  if (pushHistory) {
+  if (pushHistory && changed && window.location.protocol !== 'file:') {
     const url = new URL(window.location);
     url.searchParams.set('step', n);
     window.history.pushState({ step: n }, '', url);
   }
 
-  // Lifecycle calls per step
+  setStatus('');
   if (n === 1) {
-    // If not adding another, and returning to step 1, setup for brand new
-    if (!state.isAddingAnother) {
-      $('#cancel-add-container').style.display = 'none';
-      if (state.currentImageURL) $('#upload-title').textContent = 'Photo loaded';
-      else $('#upload-title').textContent = 'Drop your photo here';
-    }
+    refreshUploadState();
   } else if (n === 2) {
-    $('.photo-bank-section').style.display = 'block';
-    $('#btn-add-photo').style.display = 'inline-flex';
-    $('#btn-to-print').disabled = false;
     renderPhotoBank();
+    if (state.currentImageURL && !state.cropper) initCropper();
     updateCropStepButtons();
-    if (state.currentImageURL && !state.cropper) {
-       initCropper();
-    }
+  } else {
+    refreshAutoQuantity();
+    renderQuantityControls();
+    renderPrintPreview();
   }
 }
 
-// function goToCrop has been safely moved into the generic goToStep lifecycle, but let's keep a placeholder if any buttons directly call it.
+function destroyCropper() {
+  state.cropReady = false;
+  if (state.cropper) state.cropper.destroy();
+  state.cropper = null;
+}
 
 function initCropper() {
+  destroyCropper();
   const cropImage = $('#crop-image');
-  cropImage.src = state.currentImageURL;
-  
-  if (state.cropper) state.cropper.destroy();
-
+  const source = state.currentImageURL;
+  const saved = state.photos.find(p => p.id === state.currentPhotoId);
+  cropImage.src = source;
+  if (typeof Cropper !== 'function') {
+    setStatus('The crop editor could not load. Reload and try again.', true);
+    updateCropStepButtons();
+    return;
+  }
   const { w, h } = state.standard;
   state.cropper = new Cropper(cropImage, {
     aspectRatio: w / h,
@@ -402,109 +473,90 @@ function initCropper() {
     cropBoxResizable: true,
     cropBoxMovable: true,
     toggleDragModeOnDblclick: false,
+    ...(saved?.cropData ? { data: saved.cropData } : {}),
+    ready: () => {
+      if (state.currentImageURL !== source || state.step !== 2) return;
+      state.cropReady = true;
+      updateCropStepButtons();
+    },
   });
 }
 
-function addCurrentCrop() {
-  if (!state.cropper) return;
-
-  state.autoCropped = false;
-
+function saveCurrentCrop() {
+  if (!state.cropReady || !state.cropper) return false;
+  state.currentPhotoRemoved = false;
   const { w, h } = state.standard;
-  const pxW = Math.round(w / 25.4 * DPI);
-  const pxH = Math.round(h / 25.4 * DPI);
-
   const croppedCanvas = state.cropper.getCroppedCanvas({
-    width: pxW,
-    height: pxH,
+    width: mmToPx(w),
+    height: mmToPx(h),
+    fillColor: '#fff',
     imageSmoothingEnabled: true,
     imageSmoothingQuality: 'high',
   });
-
-  const label = `Person ${state.nextPhotoId}`;
-  state.photos.push({
-    id: state.nextPhotoId++,
-    label,
+  if (!croppedCanvas?.width || !croppedCanvas?.height) {
+    setStatus('This crop is empty. Move the photo into the frame and try again.', true);
+    return false;
+  }
+  const thumb = document.createElement('canvas');
+  const scale = Math.min(80 / croppedCanvas.width, 80 / croppedCanvas.height, 1);
+  thumb.width = Math.max(1, Math.round(croppedCanvas.width * scale));
+  thumb.height = Math.max(1, Math.round(croppedCanvas.height * scale));
+  thumb.getContext('2d').drawImage(croppedCanvas, 0, 0, thumb.width, thumb.height);
+  const imageData = {
     croppedCanvas,
-    imageURL: state.currentImageURL,
-    qty: 1,
-  });
+    cropData: state.cropper.getData(),
+    thumbnail: thumb.toDataURL('image/jpeg', 0.8),
+  };
+  const existing = state.photos.find(p => p.id === state.currentPhotoId);
+  if (existing) {
+    Object.assign(existing, imageData);
+  } else {
+    // Unedited auto-fill is a single-person convenience. Never inflate Person 1
+    // when a second person joins, or reset someone's explicitly chosen copies.
+    state.photos.forEach(photo => {
+      if (photo.autoFill) {
+        photo.qty = 1;
+        photo.autoFill = false;
+      }
+    });
+    const id = state.nextPhotoId++;
+    state.currentPhotoId = id;
+    state.photos.push({ id, label: `Person ${id}`, qty: 1, autoFill: state.photos.length === 0, ...imageData });
+  }
+  return true;
+}
 
+function addCurrentCrop() {
+  const wasSaved = state.photos.some(p => p.id === state.currentPhotoId);
+  if (!saveCurrentCrop()) return;
   renderPhotoBank();
   updateCropStepButtons();
-
-  // Show confirmation flash
-  const addBtn = $('#btn-add-photo');
-  addBtn.textContent = 'Added!';
-  addBtn.disabled = true;
-  setTimeout(() => {
-    addBtn.textContent = 'Add to Print';
-    addBtn.disabled = false;
-  }, 800);
+  setStatus(wasSaved ? 'Crop updated. Copies stay the same.' : 'Photo added to the print list.');
 }
 
 function resetForAnotherPhoto() {
+  state.addingFromStep = state.step;
   state.isAddingAnother = true;
   goToStep(1);
-
-  $('#upload-title').textContent = 'Upload next person\'s photo';
-  $('#upload-subtitle').textContent = 'Drop or click to browse for the next batch';
-  $('#image-preview').classList.remove('visible');
-  $('#file-input').value = '';
-  $('#btn-to-crop').disabled = true;
-  $('#cancel-add-container').style.display = 'block';
+  $('#file-input').focus();
 }
 
 function updateCropStepButtons() {
   const hasPhotos = state.photos.length > 0;
-  $('#btn-to-print').disabled = false;
+  const hasCurrent = state.photos.some(p => p.id === state.currentPhotoId);
+  const add = $('#btn-add-photo');
+  add.textContent = hasCurrent ? 'Update Crop' : 'Add to Print';
+  add.disabled = !state.cropReady;
+  $('#btn-to-print').disabled = state.currentPhotoRemoved ? !hasPhotos
+    : state.currentImageURL && !hasCurrent ? !state.cropReady : !hasPhotos;
   $('#btn-add-another').style.display = hasPhotos ? 'inline-flex' : 'none';
 }
 
 // ===== Step 3: Print Layout =====
 function goToPrint() {
-  // Always update auto-crop on 'Continue to Print' in case they tweaked cropper
-  if (state.cropper && (state.photos.length === 0 || state.autoCropped)) {
-    const { w, h } = state.standard;
-    const pxW = Math.round(w / 25.4 * DPI);
-    const pxH = Math.round(h / 25.4 * DPI);
-
-    const croppedCanvas = state.cropper.getCroppedCanvas({
-      width: pxW,
-      height: pxH,
-      imageSmoothingEnabled: true,
-      imageSmoothingQuality: 'high',
-    });
-
-    state.photos = [{
-      id: 1,
-      label: 'Photo',
-      croppedCanvas,
-      imageURL: state.currentImageURL,
-      qty: 0
-    }];
-    state.autoCropped = true;
-  }
-
-  // Set default quantities: if all are 0, set them to fill the paper
-  const totalQty = state.photos.reduce((s, p) => s + p.qty, 0);
-  if (totalQty === 0 || state.photos.length === 1) {
-    // Auto-fill: distribute evenly
-    const slots = calcGridSlots();
-    const perPhoto = Math.max(1, Math.floor(slots / state.photos.length));
-    state.photos.forEach(p => p.qty = perPhoto);
-  }
-
+  if (state.cropReady && !state.currentPhotoRemoved && !saveCurrentCrop()) return;
+  if (!state.photos.length) return;
   goToStep(3);
-  
-  if (state.photos.length === 1) {
-    $('.qty-section').style.display = 'none';
-  } else {
-    $('.qty-section').style.display = 'block';
-    renderQuantityControls();
-  }
-  
-  renderPrintPreview();
 }
 
 function getPaperDimensions() {
@@ -515,57 +567,65 @@ function getPaperDimensions() {
   return { w: Math.min(paper.w, paper.h), h: Math.max(paper.w, paper.h), name: paper.name, id: paper.id };
 }
 
-function calcGridSlots() {
-  const paper = getPaperDimensions();
-  const std = state.standard;
-  const preset = state.borderPreset;
-  const gutterMm = preset.gutterMm;
+function mmToPx(mm) {
+  return Math.round(mm * DPI / 25.4);
+}
 
-  if (gutterMm === 0) {
-    const cols = Math.floor(paper.w / std.w);
-    const rows = Math.floor(paper.h / std.h);
-    return cols * rows;
-  } else {
-    const cols = Math.floor((paper.w + gutterMm) / (std.w + gutterMm));
-    const rows = Math.floor((paper.h + gutterMm) / (std.h + gutterMm));
-    return cols * rows;
+function getGrid() {
+  const paper = getPaperDimensions();
+  const paperPxW = mmToPx(paper.w);
+  const paperPxH = mmToPx(paper.h);
+  const photoPxW = mmToPx(state.standard.w);
+  const photoPxH = mmToPx(state.standard.h);
+  const gutterPx = mmToPx(state.borderPreset.gutterMm);
+  const cols = Math.floor((paperPxW + gutterPx) / (photoPxW + gutterPx));
+  const rows = Math.floor((paperPxH + gutterPx) / (photoPxH + gutterPx));
+  return { paper, paperPxW, paperPxH, photoPxW, photoPxH, gutterPx, cols, rows, slots: cols * rows };
+}
+
+function refreshAutoQuantity() {
+  const photo = state.photos[0];
+  if (state.photos.length === 1 && photo.autoFill) {
+    photo.qty = Math.max(1, Math.min(MAX_QUANTITY, getGrid().slots));
   }
 }
 
 function renderPrintPreview() {
-  const paper = getPaperDimensions();
-  const std = state.standard;
+  const { paper, paperPxW, paperPxH, photoPxW, photoPxH, gutterPx, cols, rows, slots } = getGrid();
   const preset = state.borderPreset;
-  const gutterPx = Math.round(preset.gutterMm / 25.4 * DPI);
-
-  // Paper dimensions in pixels at 300 DPI
-  const paperPxW = Math.round(paper.w / 25.4 * DPI);
-  const paperPxH = Math.round(paper.h / 25.4 * DPI);
-
-  // Photo dimensions in pixels
-  const photoPxW = Math.round(std.w / 25.4 * DPI);
-  const photoPxH = Math.round(std.h / 25.4 * DPI);
-
-  // Calculate grid
-  let cols, rows;
-  if (gutterPx === 0) {
-    cols = Math.floor(paperPxW / photoPxW);
-    rows = Math.floor(paperPxH / photoPxH);
-  } else {
-    cols = Math.floor((paperPxW + gutterPx) / (photoPxW + gutterPx));
-    rows = Math.floor((paperPxH + gutterPx) / (photoPxH + gutterPx));
-  }
-
-  const maxSlots = cols * rows;
-
-  // Build flat photo list from quantities
+  const quantity = state.photos.reduce((sum, photo) => sum + photo.qty, 0);
+  state.pageCount = slots ? Math.ceil(quantity / slots) : 0;
+  state.printPage = Math.max(0, Math.min(state.printPage, state.pageCount - 1));
+  const start = state.printPage * slots;
+  const end = start + slots;
   const photoList = [];
+  let cursor = 0;
   for (const p of state.photos) {
-    for (let i = 0; i < p.qty; i++) {
+    for (let i = Math.max(cursor, start); i < Math.min(cursor + p.qty, end); i++) {
       photoList.push(p);
     }
+    cursor += p.qty;
+    if (cursor >= end) break;
   }
-  const totalPhotos = Math.min(photoList.length, maxSlots);
+  const stateOfPage = state.pageCount > 1 ? `Sheet ${state.printPage + 1} of ${state.pageCount}` : 'Print sheet';
+  $('#page-controls').hidden = state.pageCount < 2;
+  $('#page-number').textContent = stateOfPage;
+  $('#btn-prev-page').disabled = state.printPage <= 0;
+  $('#btn-next-page').disabled = state.printPage + 1 >= state.pageCount;
+  $('#btn-download').disabled = !state.pageCount || state.downloading;
+  $('#btn-download').textContent = state.pageCount > 1 ? `Download Sheet ${state.printPage + 1}` : 'Download Print File';
+  $('#layout-info').textContent = !slots
+    ? 'This photo size does not fit the selected paper. Choose larger paper or a different orientation.'
+    : !quantity ? 'No copies selected. Use + next to a photo to add it.'
+    : `${photoList.length} of ${slots} slots used · ${paper.name} · ${DPI} DPI`;
+  $('#layout-hint').textContent = !state.pageCount ? '' : state.pageCount > 1
+    ? `${quantity} copies across ${state.pageCount} sheets. Preview and download each sheet separately. Print at Actual Size (100%).`
+    : 'Print at Actual Size (100%), not Fit to Page.';
+  const canvas = $('#print-canvas');
+  canvas.hidden = !state.pageCount;
+  if (!state.pageCount) return;
+  canvas.setAttribute('aria-label', `${stateOfPage}: ${photoList.length} photos on ${paper.name}`);
+  const totalPhotos = photoList.length;
 
   // Calculate offsets based on alignment
   let offsetX, offsetY;
@@ -581,7 +641,6 @@ function renderPrintPreview() {
   }
 
   // Draw on canvas
-  const canvas = $('#print-canvas');
   canvas.width = paperPxW;
   canvas.height = paperPxH;
   const ctx = canvas.getContext('2d');
@@ -681,38 +740,91 @@ function renderPrintPreview() {
     }
   }
 
-  // Info text
-  const slotsUsed = totalPhotos;
-  const slotsAvailable = maxSlots;
-  const personSummary = state.photos.filter(p => p.qty > 0).map(p => `${p.qty}× ${p.label}`).join(', ');
-  const warnText = photoList.length > maxSlots ? ` (${photoList.length - maxSlots} won't fit)` : '';
-
-  $('#layout-info').textContent =
-    `${slotsUsed} / ${slotsAvailable} slots (${cols}×${rows}) on ${paper.name} at 300 DPI` +
-    (personSummary ? ` — ${personSummary}` : '') +
-    warnText;
-
-  canvas.style.maxWidth = '100%';
-  canvas.style.height = 'auto';
 }
 
 // ===== Download =====
-function downloadPrint() {
+function encodeCanvas(canvas, mimeType) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error('Could not encode image')), mimeType, 0.95);
+  });
+}
+
+async function downloadPrint() {
+  if (!state.pageCount || state.downloading) return;
   const format = $('#format-select').value;
   const mimeType = format === 'png' ? 'image/png' : 'image/jpeg';
-  const quality = format === 'png' ? undefined : 0.95;
   const ext = format === 'png' ? 'png' : 'jpg';
-
-  $('#print-canvas').toBlob((blob) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
+  const sheetSuffix = state.pageCount > 1 ? `-sheet-${state.printPage + 1}` : '';
+  const filename = `passport-photo-${state.standard.id}-${state.paper.id}-${state.orientation}${sheetSuffix}.${ext}`;
+  const btn = $('#btn-download');
+  state.downloading = btn.disabled = true;
+  let a;
+  let url;
+  try {
+    setStatus('');
+    const blob = await encodeCanvas($('#print-canvas'), mimeType);
+    const densityBlob = await withPrintDensity(blob, DPI);
+    url = URL.createObjectURL(densityBlob);
+    a = document.createElement('a');
     a.href = url;
-    a.download = `passport-photo-${state.standard.id}-${getPaperDimensions().id}-${state.orientation}.${ext}`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }, mimeType, quality);
+  } catch {
+    if (state.step === 3) setStatus('Could not create the print file. Try again or switch formats.', true);
+  } finally {
+    a?.remove();
+    // Let browsers begin reading the new object URL before we release it.
+    if (url) setTimeout(() => URL.revokeObjectURL(url), 30000);
+    state.downloading = false;
+    btn.disabled = !state.pageCount;
+  }
+}
+
+async function withPrintDensity(blob, dpi) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  if (blob.type === 'image/jpeg') {
+    if (bytes[0] !== 0xff || bytes[1] !== 0xd8) throw new Error('Not a JPEG');
+    // Replace JFIF density in-place or insert a minimal JFIF segment after SOI.
+    const jfif = [0x4a, 0x46, 0x49, 0x46, 0x00];
+    const found = bytes.length >= 20 && bytes[2] === 0xff && bytes[3] === 0xe0 &&
+      (bytes[4] * 256 + bytes[5]) >= 16 && jfif.every((byte, i) => bytes[i + 6] === byte);
+    if (found) {
+      bytes[13] = 1; // dots per inch
+      const view = new DataView(bytes.buffer);
+      view.setUint16(14, dpi);
+      view.setUint16(16, dpi);
+      return new Blob([bytes], { type: blob.type });
+    }
+    const density = [dpi >> 8, dpi & 255];
+    const segment = new Uint8Array([0xff, 0xe0, 0x00, 0x10, ...jfif, 1, 1, 1, ...density, ...density, 0, 0]);
+    return new Blob([bytes.subarray(0, 2), segment, bytes.subarray(2)], { type: blob.type });
+  }
+  const view = new DataView(bytes.buffer);
+  if (view.getUint32(0) !== 0x89504e47 || view.getUint32(12) !== 0x49484452) throw new Error('Not a PNG');
+  const phys = 0x70485973;
+  const chunk = new Uint8Array(21);
+  const densityView = new DataView(chunk.buffer);
+  densityView.setUint32(0, 9);
+  densityView.setUint32(4, phys);
+  densityView.setUint32(8, Math.round(dpi / 0.0254));
+  densityView.setUint32(12, Math.round(dpi / 0.0254));
+  chunk[16] = 1; // pixels per meter
+  let crc = 0xffffffff;
+  for (const value of chunk.subarray(4, 17)) {
+    crc ^= value;
+    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  densityView.setUint32(17, crc ^ 0xffffffff);
+  const firstChunkEnd = 8 + 12 + view.getUint32(8);
+  const parts = [bytes.subarray(0, firstChunkEnd), chunk];
+  for (let at = firstChunkEnd; at + 12 <= bytes.length;) {
+    const next = at + view.getUint32(at) + 12;
+    if (next > bytes.length) throw new Error('Truncated PNG');
+    if (view.getUint32(at + 4) !== phys) parts.push(bytes.subarray(at, next));
+    at = next;
+  }
+  return new Blob(parts, { type: blob.type });
 }
 
 // ===== Start =====
